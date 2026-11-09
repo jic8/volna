@@ -479,10 +479,43 @@ fn is_playlist(path: &Path) -> bool {
     has_extension(path, &["m3u", "m3u8"])
 }
 
+/// Windows-1251 — типовая кодировка M3U из Windows (байт 0x80..0xFF -> символ).
+const CP1251: [char; 128] = [
+    'Ђ','Ѓ','\u{201a}','ѓ','\u{201e}','\u{2026}','\u{2020}','\u{2021}',
+    '\u{20ac}','\u{2030}','Љ','\u{2039}','Њ','Ќ','Ћ','Џ',
+    'ђ','\u{2018}','\u{2019}','\u{201c}','\u{201d}','\u{2022}','\u{2013}','\u{2014}',
+    '\u{fffd}','\u{2122}','љ','\u{203a}','њ','ќ','ћ','џ',
+    '\u{a0}','Ў','ў','Ј','¤','Ґ','¦','§',
+    'Ё','©','Є','«','¬','\u{ad}','®','Ї',
+    '°','±','І','і','ґ','µ','¶','·',
+    'ё','\u{2116}','є','»','ј','Ѕ','ѕ','ї',
+    'А','Б','В','Г','Д','Е','Ж','З',
+    'И','Й','К','Л','М','Н','О','П',
+    'Р','С','Т','У','Ф','Х','Ц','Ч',
+    'Ш','Щ','Ъ','Ы','Ь','Э','Ю','Я',
+    'а','б','в','г','д','е','ж','з',
+    'и','й','к','л','м','н','о','п',
+    'р','с','т','у','ф','х','ц','ч',
+    'ш','щ','ъ','ы','ь','э','ю','я',
+];
+
+/// M3U читается как UTF-8, а если байты не UTF-8 — как Windows-1251: иначе список
+/// из Windows молча становится пустым.
+fn decode_text(bytes: &[u8]) -> String {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.trim_start_matches('\u{feff}').to_owned();
+    }
+    bytes
+        .iter()
+        .map(|&b| if b < 0x80 { b as char } else { CP1251[usize::from(b - 0x80)] })
+        .collect()
+}
+
 fn read_m3u(path: &Path) -> (Vec<String>, Option<usize>) {
-    let Ok(content) = std::fs::read_to_string(path) else {
+    let Ok(bytes) = std::fs::read(path) else {
         return (Vec::new(), None);
     };
+    let content = decode_text(&bytes);
     let base = path.parent().unwrap_or(Path::new("/"));
     let mut uris = Vec::new();
     let mut current = None;
