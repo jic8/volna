@@ -15,6 +15,8 @@
     "--device=dri",
     "--socket=pulseaudio",
     "--filesystem=xdg-music:ro",
+    "--filesystem=xdg-config/plasma-org.kde.plasma.desktop-appletsrc:ro",
+    "--filesystem=xdg-config/plasmarc:ro",
     "--own-name=org.mpris.MediaPlayer2.Volna"
   ],
   "modules": [
