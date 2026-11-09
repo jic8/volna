@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use adw::prelude::*;
 use gst::prelude::*;
-use gtk::glib;
+use gtk::{gdk, glib};
 
 const SAMPLE_RATE: usize = 8000;
 /// 100 значений RMS на секунду аудио
@@ -128,18 +128,21 @@ impl Waveform {
             .vexpand(true)
             .cursor(&gtk::gdk::Cursor::from_name("pointer", None).unwrap())
             .build();
+        area.add_css_class("waveform");
         let state = Rc::new(RefCell::new(State::default()));
 
         area.set_draw_func(glib::clone!(
             #[strong]
             state,
-            move |area, cr, w, h| draw(area, cr, w as f64, h as f64, &state.borrow())
-        ));
-
-        adw::StyleManager::default().connect_accent_color_notify(glib::clone!(
-            #[weak]
-            area,
-            move |_| area.queue_draw()
+            move |area, cr, w, h| {
+                // у самой полосы цвет — акцент из CSS, поэтому обычный цвет текста
+                // просим у родителя
+                let text = area
+                    .parent()
+                    .map(|parent| parent.color())
+                    .unwrap_or_else(|| area.color());
+                draw(cr, w as f64, h as f64, &state.borrow(), &text, &area.color());
+            }
         ));
 
         Self { area, state }
@@ -212,9 +215,14 @@ impl Waveform {
     }
 }
 
-fn draw(area: &gtk::DrawingArea, cr: &gtk::cairo::Context, w: f64, h: f64, state: &State) {
-    let fg = area.color();
-    let accent = adw::StyleManager::default().accent_color_rgba();
+fn draw(
+    cr: &gtk::cairo::Context,
+    w: f64,
+    h: f64,
+    state: &State,
+    text: &gdk::RGBA,
+    accent: &gdk::RGBA,
+) {
     let head_x = (state.drag.unwrap_or(state.progress) * w).round();
 
     let bars = ((w - BAR_WIDTH) / BAR_STEP).floor().max(0.0) as usize + 1;
@@ -233,7 +241,7 @@ fn draw(area: &gtk::DrawingArea, cr: &gtk::cairo::Context, w: f64, h: f64, state
 
         let x = i as f64 * BAR_STEP;
         let bar_height = (amp as f64 * max_height).max(2.0);
-        let color = if x + BAR_WIDTH / 2.0 < head_x { &accent } else { &fg };
+        let color = if x + BAR_WIDTH / 2.0 < head_x { accent } else { text };
         cr.set_source_rgba(
             color.red() as f64,
             color.green() as f64,
@@ -252,6 +260,141 @@ fn draw(area: &gtk::DrawingArea, cr: &gtk::cairo::Context, w: f64, h: f64, state
     );
     cr.rectangle((head_x - 1.0).max(0.0), 0.0, 2.0, h);
     let _ = cr.fill();
+}
+
+/// Проверки самой отрисовки: дисплей не нужен, рисуем в поверхность cairo.
+#[cfg(test)]
+mod painting {
+    use super::*;
+
+    const TEXT: (f32, f32, f32) = (0.5, 0.5, 0.5);
+    const ACCENT: (f32, f32, f32) = (0.9, 0.1, 0.1);
+
+    /// Красит полосу шириной `w` с прогрессом `progress` на чёрный фон и
+    /// возвращает пиксель в (`x`, `y`).
+    fn paint(w: i32, h: i32, progress: f64, x: i32, y: i32) -> (u8, u8, u8) {
+        let mut surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, w, h).unwrap();
+        let cr = gtk::cairo::Context::new(&surface).unwrap();
+        cr.set_source_rgb(0.0, 0.0, 0.0);
+        let _ = cr.paint();
+
+        let state = State {
+            peaks: vec![0.5; 400],
+            max: 1.0,
+            progress,
+            drag: None,
+        };
+        draw(
+            &cr,
+            w as f64,
+            h as f64,
+            &state,
+            &gdk::RGBA::new(TEXT.0, TEXT.1, TEXT.2, 1.0),
+            &gdk::RGBA::new(ACCENT.0, ACCENT.1, ACCENT.2, 1.0),
+        );
+        drop(cr);
+        surface.flush();
+        pixel(&mut surface, x, y)
+    }
+
+    /// В cairo пиксель ARGB32 лежит в памяти как B, G, R, A.
+    fn pixel(surface: &mut gtk::cairo::ImageSurface, x: i32, y: i32) -> (u8, u8, u8) {
+        let stride = surface.stride();
+        let data = surface.data().expect("the surface has data");
+        let at = (y * stride + x * 4) as usize;
+        (data[at + 2], data[at + 1], data[at])
+    }
+
+    fn near(actual: (u8, u8, u8), expected: (f32, f32, f32)) -> bool {
+        let expected = (
+            (expected.0 * 255.0).round() as i32,
+            (expected.1 * 255.0).round() as i32,
+            (expected.2 * 255.0).round() as i32,
+        );
+        [
+            (actual.0 as i32, expected.0),
+            (actual.1 as i32, expected.1),
+            (actual.2 as i32, expected.2),
+        ]
+        .into_iter()
+        .all(|(got, want)| (got - want).abs() <= 4)
+    }
+
+    /// Штрихи рисуются с прозрачностью 0,75 поверх фона, поэтому ожидаемый цвет —
+    /// смесь цвета элемента с чёрным фоном.
+    fn mixed(color: (f32, f32, f32)) -> (f32, f32, f32) {
+        (
+            color.0 * 0.75,
+            color.1 * 0.75,
+            color.2 * 0.75,
+        )
+    }
+
+    #[test]
+    fn played_part_is_accent_and_the_rest_is_the_text_color() {
+        // Штрихи стоят на x, кратных BAR_STEP; головка на половине ширины — 60.
+        assert!(
+            near(paint(120, 20, 0.5, 10, 10), mixed(ACCENT)),
+            "до головки ждали акцент, получили {:?}",
+            paint(120, 20, 0.5, 10, 10)
+        );
+        assert!(
+            near(paint(120, 20, 0.5, 100, 10), mixed(TEXT)),
+            "после головки ждали цвет текста, получили {:?}",
+            paint(120, 20, 0.5, 100, 10)
+        );
+    }
+
+    #[test]
+    fn playhead_is_a_full_color_line_over_the_wave() {
+        // Линия головки рисуется без прозрачности и поэтому темнее штрихов.
+        let line = paint(120, 20, 0.5, 59, 10);
+        assert!(near(line, ACCENT), "головка должна быть чистым акцентом, получили {line:?}");
+        assert_ne!(line, paint(120, 20, 0.5, 55, 10));
+    }
+
+    /// Без данных огибающей полоса остаётся плоской: это видно пользователю
+    /// вместо пустого места, и головка всё равно на месте.
+    #[test]
+    fn track_without_peaks_is_a_flat_baseline() {
+        let mut surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 120, 20).unwrap();
+        let cr = gtk::cairo::Context::new(&surface).unwrap();
+        cr.set_source_rgb(0.0, 0.0, 0.0);
+        let _ = cr.paint();
+        let state = State {
+            peaks: Vec::new(),
+            max: 0.0,
+            progress: 0.5,
+            drag: None,
+        };
+        draw(
+            &cr,
+            120.0,
+            20.0,
+            &state,
+            &gdk::RGBA::new(TEXT.0, TEXT.1, TEXT.2, 1.0),
+            &gdk::RGBA::new(ACCENT.0, ACCENT.1, ACCENT.2, 1.0),
+        );
+        drop(cr);
+        surface.flush();
+        assert!(
+            near(pixel(&mut surface, 10, 10), mixed(ACCENT)),
+            "до головки плоская базовая линия должна быть акцентной"
+        );
+        assert!(
+            near(pixel(&mut surface, 100, 10), mixed(TEXT)),
+            "после головки базовая линия остаётся цветом текста"
+        );
+        assert_eq!(
+            pixel(&mut surface, 10, 15),
+            (0, 0, 0),
+            "без данных штрихи не должны расти"
+        );
+        assert!(
+            near(pixel(&mut surface, 59, 10), ACCENT),
+            "головка при пустой волне всё равно нужна"
+        );
+    }
 }
 
 /// Проверки раскодировки: нужен GStreamer и живые источники, поэтому они под `ignore`.

@@ -1,3 +1,4 @@
+mod accent;
 mod mpris;
 mod player;
 mod playlist;
@@ -41,6 +42,8 @@ fn main() -> glib::ExitCode {
             &css,
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
+
+        accent::start();
 
         app.add_action_entries([gio::ActionEntry::builder("about")
             .activate(|app: &adw::Application, _, _| show_about(app))

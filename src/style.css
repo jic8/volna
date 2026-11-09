@@ -11,9 +11,16 @@
   -gtk-icon-size: 20px;
 }
 
+/* Единственный источник акцентного цвета: --volna-accent ставит accent.rs,
+   подобрав цвет обоев. Без него те же правила берут акцент темы. */
+.waveform,
 .current-track .track-title,
 .current-track .track-indicator {
-  color: var(--accent-color);
+  color: var(--volna-accent, @accent_color);
+}
+
+.current-track .track-title,
+.current-track .track-indicator {
   font-weight: bold;
 }
 
