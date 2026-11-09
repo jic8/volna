@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc;
 
@@ -446,20 +447,33 @@ pub fn expand(uris: Vec<String>) -> (Vec<String>, Option<usize>) {
                 current = current.or(cur.map(|c| c + out.len()));
                 out.extend(tracks);
             }
-            _ => out.push(uri),
-        }
+            _ => out.push(uri),        }
     }
     (out, current)
 }
 
 fn collect_dir(dir: &Path, out: &mut Vec<String>) {
+    let mut seen = HashSet::new();
+    if let Ok(real) = dir.canonicalize() {
+        seen.insert(real);
+    }
+    walk_dir(dir, out, &mut seen);
+}
+
+/// Канонический путь каждого каталога попадает в `seen` один раз: ссылка на уже
+/// пройденный каталог пропускается, поэтому нет ни дублей, ни бесконечного цикла.
+fn walk_dir(dir: &Path, out: &mut Vec<String>, seen: &mut HashSet<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let mut paths: Vec<_> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
     paths.sort();
     for path in paths {
         if path.is_dir() {
-            collect_dir(&path, out);
-        } else if is_audio(&path) {
+            let Ok(real) = path.canonicalize() else { continue };
+            if !seen.insert(real) {
+                continue;
+            }
+            walk_dir(&path, out, seen);
+        } else if path.is_file() && is_audio(&path) {
             out.push(gio::File::for_path(&path).uri().to_string());
         }
     }
