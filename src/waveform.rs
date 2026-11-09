@@ -12,6 +12,8 @@ const SAMPLE_RATE: usize = 8000;
 const BUCKET: usize = SAMPLE_RATE / 100;
 const BAR_WIDTH: f64 = 2.0;
 const BAR_STEP: f64 = 5.0;
+/// Если источник молчит 50 тактов по 100 мс, данных больше не будет.
+const STALL_TICKS: u32 = 50;
 
 /// Декодирует файл в фоновом потоке и возвращает огибающую (RMS).
 pub fn analyze(uri: String, cancel: Arc<AtomicBool>) -> async_channel::Receiver<Vec<f32>> {
@@ -64,13 +66,15 @@ fn decode_peaks(uri: &str, cancel: &AtomicBool) -> Result<Vec<f32>, Box<dyn std:
 
     let mut peaks = Vec::new();
     let (mut acc, mut count) = (0f32, 0usize);
+    let mut idle: u32 = 0;
     let result = loop {
         if cancel.load(Ordering::Relaxed) {
             break Err("cancelled".into());
         }
         if let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(100)) {
+            idle = 0;
             let Some(buffer) = sample.buffer() else { continue };
-            let map = buffer.map_readable()?;
+            let Ok(map) = buffer.map_readable() else { continue };
             for chunk in map.as_slice().chunks_exact(4) {
                 let s = f32::from_le_bytes(chunk.try_into().unwrap());
                 acc += s * s;
@@ -90,9 +94,16 @@ fn decode_peaks(uri: &str, cancel: &AtomicBool) -> Result<Vec<f32>, Box<dyn std:
                 break Err(err.error().to_string().into());
             }
         }
+        idle += 1;
+        if idle >= STALL_TICKS {
+            break Err("источник не отдаёт данные".into());
+        }
     };
 
-    pipeline.set_state(gst::State::Null)?;
+    // остановка конвейера может зависнуть на мёртвом источнике, поэтому она в отдельном потоке
+    std::thread::spawn(move || {
+        let _ = pipeline.set_state(gst::State::Null);
+    });
     result
 }
 
