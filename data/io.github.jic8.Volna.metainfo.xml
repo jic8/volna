@@ -63,6 +63,16 @@
   </provides>
 
   <releases>
+    <release version="0.3.2" date="2026-11-09">
+      <description>
+        <p>Adding a folder no longer puts the same tracks in twice when the folder contains links to folders, and a link that points back no longer sends the scan around in circles.</p>
+        <p>Files that are not music — video, text, broken links, sockets — stay out of the playlist, whether they come from a folder or from a drag and drop.</p>
+        <p>M3U playlists saved in Windows-1251 keep their names readable instead of turning into garbage.</p>
+        <p>Drawing the wave no longer waits forever: when a source stops delivering data, the wave gives up after a few seconds and the player keeps working.</p>
+        <p>The window no longer freezes when switching away from a source that stopped delivering data: the previous track is stopped in the background, and the volume stays where it was set.</p>
+        <p>The wave and the current track are now painted in a colour taken from the desktop wallpaper, so the player matches the desktop. Where the wallpaper cannot be read — another desktop, a black-and-white picture — the theme accent is used as before.</p>
+      </description>
+    </release>
     <release version="0.3.1" date="2026-10-12">
       <description>
         <p>Fixed missing translations when installing from the Volna repository.</p>
