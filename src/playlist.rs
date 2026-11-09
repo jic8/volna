@@ -447,7 +447,13 @@ pub fn expand(uris: Vec<String>) -> (Vec<String>, Option<usize>) {
                 current = current.or(cur.map(|c| c + out.len()));
                 out.extend(tracks);
             }
-            _ => out.push(uri),        }
+            Some(path) => {
+                if is_audio(&path) {
+                    out.push(uri);
+                }
+            }
+            None => out.push(uri),
+        }
     }
     (out, current)
 }
