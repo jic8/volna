@@ -594,3 +594,128 @@ pub fn format_duration(t: gst::ClockTime) -> String {
     }
 }
 
+
+/// Папка с фикстурами для тестов `expand`; убирается за собой.
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("volna-fixtures-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("нет папки для фикстур");
+            Self(dir)
+        }
+
+        fn file(&self, rel: &str) {
+            let path = self.0.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, []).unwrap();
+        }
+
+        fn link(&self, target: &str, rel: &str) {
+            let path = self.0.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            symlink(target, &path).unwrap();
+        }
+
+        /// Треки, которые `expand` найдёт в указанной папке.
+        fn tracks(&self, rel: &str) -> Vec<String> {
+            let uri = gio::File::for_path(self.0.join(rel)).uri().to_string();
+            let (mut out, _) = expand(vec![uri]);
+            out.sort();
+            out
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn link_to_own_folder_is_walked_once() {
+        let f = Fixture::new("self-link");
+        f.file("x.mp3");
+        f.file("y.mp3");
+        f.link(".", "link");
+        let got = f.tracks(".");
+        assert_eq!(got.len(), 2, "самоссылка на папку: {got:?}");
+    }
+
+    #[test]
+    fn two_links_to_one_folder_give_one_pass() {
+        let f = Fixture::new("two-links");
+        f.file("shared/s1.mp3");
+        f.file("shared/s2.mp3");
+        f.link("../shared", "pair/a");
+        f.link("../shared", "pair/b");
+        let got = f.tracks(".");
+        assert_eq!(got.len(), 2, "две ссылки на одну папку: {got:?}");
+    }
+
+    #[test]
+    fn link_to_parent_does_not_loop() {
+        let f = Fixture::new("parent-link");
+        f.file("c1.mp3");
+        f.file("c2.mp3");
+        f.link("..", "sub/back");
+        let got = f.tracks(".");
+        assert_eq!(got.len(), 2, "ссылка на родителя: {got:?}");
+    }
+
+    #[test]
+    fn not_a_regular_file_is_not_a_track() {
+        let f = Fixture::new("not-file");
+        f.file("x.mp3");
+        f.file("inner.mp3/z.mp3");
+        f.link("/volna/does-not-exist.mp3", "broken.mp3");
+        std::os::unix::net::UnixListener::bind(f.0.join("socket.mp3")).unwrap();
+        let got = f.tracks(".");
+        assert_eq!(got.len(), 2, "битая ссылка и сокет: {got:?}");
+    }
+
+    #[test]
+    fn dragged_non_audio_files_are_dropped() {
+        let f = Fixture::new("drop-filter");
+        f.file("video.mkv");
+        f.file("notes.txt");
+        f.file("broken.mp3");
+        f.file("tone.wav");
+        let uris = ["video.mkv", "notes.txt", "broken.mp3", "tone.wav"]
+            .iter()
+            .map(|n| gio::File::for_path(f.0.join(n)).uri().to_string())
+            .collect();
+        let (mut got, _) = expand(uris);
+        got.sort();
+        assert_eq!(got.len(), 2, "не-аудио попало в плейлист: {got:?}");
+        assert!(got.iter().all(|u| u.ends_with(".mp3") || u.ends_with(".wav")));
+    }
+
+    #[test]
+    fn m3u_entries_are_kept_as_is() {
+        let f = Fixture::new("m3u");
+        std::fs::write(f.0.join("list.m3u"), "missing.mp3\ntone.wav\n").unwrap();
+        f.file("tone.wav");
+        let uri = gio::File::for_path(f.0.join("list.m3u")).uri().to_string();
+        let (got, _) = expand(vec![uri]);
+        assert_eq!(got.len(), 2, "m3u должен раскрываться как раньше: {got:?}");
+    }
+
+    #[test]
+    fn real_subfolders_are_still_found() {
+        let f = Fixture::new("nested");
+        f.file("one/a.mp3");
+        f.file("two/b.flac");
+        f.file("two/deep/c.ogg");
+        let got = f.tracks(".");
+        assert_eq!(got.len(), 3, "потерялись обычные папки: {got:?}");
+    }
+}

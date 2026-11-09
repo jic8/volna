@@ -253,3 +253,179 @@ fn draw(area: &gtk::DrawingArea, cr: &gtk::cairo::Context, w: f64, h: f64, state
     cr.rectangle((head_x - 1.0).max(0.0), 0.0, 2.0, h);
     let _ = cr.fill();
 }
+
+/// Проверки раскодировки: нужен GStreamer и живые источники, поэтому они под `ignore`.
+/// Запуск: `cargo test -- --ignored --test-threads=1` (около минуты, тест про
+/// незапускающийся источник ждёт 15 с специально).
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use gtk::gio;
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    /// Вызывает настоящую `decode_peaks`; `None` — если за `budget_ms` она не завершилась.
+    fn decode(uri: &str, budget_ms: u64) -> (Option<Result<Vec<f32>, String>>, f64) {
+        gst::init().ok();
+        let (tx, rx) = mpsc::channel();
+        let uri = uri.to_string();
+        std::thread::spawn(move || {
+            let cancel = AtomicBool::new(false);
+            let result = decode_peaks(&uri, &cancel);
+            let _ = tx.send(match result {
+                Ok(peaks) => Ok(peaks),
+                Err(err) => Err(err.to_string()),
+            });
+        });
+        let start = Instant::now();
+        let got = rx.recv_timeout(Duration::from_millis(budget_ms)).ok();
+        (got, start.elapsed().as_secs_f64())
+    }
+
+    /// Отдельный поток-писатель для fifo; `keep` секунд он держит источник открытым,
+    /// данных после стартовых трёх секунд больше не даёт.
+    fn feed_then_silence(path: &Path, keep: u64) {
+        let path = path.to_path_buf();
+        std::thread::spawn(move || {
+            let Ok(mut writer) = std::fs::OpenOptions::new().write(true).open(&path) else { return };
+            use std::io::Write;
+            let _ = writer.write_all(&wave(3, false));
+            std::thread::sleep(Duration::from_secs(keep));
+        });
+    }
+
+    /// Поток, который отдаёт данные без конца: EOS не наступает, источник жив.
+    fn feed_forever(path: PathBuf, rounds: u32) {
+        std::thread::spawn(move || {
+            let Ok(mut writer) = std::fs::OpenOptions::new().write(true).open(&path) else { return };
+            use std::io::Write;
+            let chunk = wave(1, true);
+            let _ = writer.write_all(&chunk);
+            for _ in 0..rounds {
+                std::thread::sleep(Duration::from_millis(150));
+                if writer.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    fn fifo(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("volna-wave-{name}"));
+        let _ = std::fs::remove_file(&path);
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        assert!(made, "mkfifo недоступен, проверку провести нельзя");
+        path
+    }
+
+    fn uri_of(path: &Path) -> String {
+        gio::File::for_path(path).uri().to_string()
+    }
+
+    /// mono WAV на `seconds` секунд; у `streaming` варианта длина в заголовке
+    /// неизвестна, поэтому GStreamer не присылает EOS.
+    fn wave(seconds: u64, streaming: bool) -> Vec<u8> {
+        let rate = 8000u32;
+        let frames = rate as usize * seconds as usize;
+        let data: Vec<u8> = (0..frames)
+            .flat_map(|i| {
+                let value = (2000.0 * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / rate as f64).sin()) as i16;
+                value.to_le_bytes()
+            })
+            .collect();
+        let unknown = 0xFFFF_FFFFu32;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(if streaming { unknown } else { 36 + data.len() as u32 }).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&[1, 0, 1, 0]);
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * 2).to_le_bytes());
+        out.extend_from_slice(&[2, 0, 16, 0]);
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(if streaming { unknown } else { data.len() as u32 }).to_le_bytes());
+        out.extend_from_slice(&data);
+        out
+    }
+
+    #[test]
+    #[ignore = "нужен GStreamer; cargo test -- --ignored --test-threads=1"]
+    fn ordinary_file_is_decoded_to_the_end() {
+        let path = std::env::temp_dir().join("volna-wave-tone.wav");
+        std::fs::write(&path, wave(4, false)).unwrap();
+        let (result, _) = decode(&uri_of(&path), 30_000);
+        let _ = std::fs::remove_file(&path);
+        let peaks = result.expect("раскодировка не завершилась").expect("обычный файл не раскодировался");
+        assert!(peaks.len() >= 300, "мало значений огибающей: {}", peaks.len());
+        assert!(peaks.iter().any(|p| *p > 0.02), "огибающая пустая");
+    }
+
+    #[test]
+    #[ignore = "нужен GStreamer; cargo test -- --ignored --test-threads=1"]
+    fn silent_source_gives_up_instead_of_hanging() {
+        let path = fifo("silence");
+        feed_then_silence(&path, 40);
+        let (result, seconds) = decode(&uri_of(&path), 30_000);
+        let _ = std::fs::remove_file(&path);
+        let error = result.expect("источник замолчал, но раскодировка не завершилась")
+            .expect_err("ожидалась ошибка молчания");
+        assert!(seconds < 12.0, "слишком долго: {seconds:.1} с");
+        assert!(error.contains("не отдаёт данные"), "другая ошибка: {error}");
+    }
+
+    #[test]
+    #[ignore = "нужен GStreamer; cargo test -- --ignored --test-threads=1"]
+    fn broken_source_reports_its_own_error() {
+        let path = std::env::temp_dir().join("volna-wave-notes.txt");
+        std::fs::write(&path, "не музыка").unwrap();
+        let (result, _) = decode(&uri_of(&path), 30_000);
+        let _ = std::fs::remove_file(&path);
+        let error = result.expect("раскодировка не завершилась").expect_err("ожидалась ошибка источника");
+        assert!(!error.contains("Null"), "ошибка остановки конвейера затёрла настоящую: {error}");
+    }
+
+    #[test]
+    #[ignore = "нужен GStreamer; cargo test -- --ignored --test-threads=1"]
+    fn cancel_stops_a_live_source_quickly() {
+        let path = fifo("live");
+        feed_forever(path.clone(), 400);
+        std::thread::sleep(Duration::from_millis(700));
+        gst::init().ok();
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let uri = uri_of(&path);
+        std::thread::spawn(move || {
+            let result = decode_peaks(&uri, &flag);
+            let _ = tx.send(match result {
+                Ok(peaks) => Ok(peaks.len()),
+                Err(err) => Err(err.to_string()),
+            });
+        });
+        std::thread::sleep(Duration::from_millis(1500));
+        cancel.store(true, Ordering::Relaxed);
+        let start = Instant::now();
+        let result = rx.recv_timeout(Duration::from_secs(10));
+        let _ = std::fs::remove_file(&path);
+        let error = result.expect("отмена не дошла до раскодировки").expect_err("живой источник должен быть отменён");
+        assert!(error.contains("cancelled"), "другая ошибка: {error}");
+        assert!(start.elapsed() < Duration::from_millis(1500), "отмена запоздала");
+    }
+
+    /// Граница страховки: источник, который так и не открылся, стоит внутри
+    /// `set_state(Playing)`, и цикл раскодировки до него не доходит.
+    #[test]
+    #[ignore = "нужен GStreamer; cargo test -- --ignored --test-threads=1"]
+    fn source_that_never_opens_is_not_covered() {
+        let path = fifo("dead");
+        let (result, seconds) = decode(&uri_of(&path), 15_000);
+        let _ = std::fs::remove_file(&path);
+        assert!(result.is_none(), "источник всё-таки завершился за {seconds:.1} с");
+    }
+}
