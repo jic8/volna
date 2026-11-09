@@ -15,6 +15,7 @@ Built with **Rust**, **GTK4**, **libadwaita** and **GStreamer**.
 *   **Playlists:** open individual files or whole folders, save and load M3U playlists.
 *   **Playback speed:** 0.5× to 2× without changing the pitch.
 *   **Session restore:** the playback queue is restored on the next launch.
+*   **Desktop colour:** the wave and the current track take the dominant colour of the desktop wallpaper (KDE Plasma and GNOME); other desktops keep the theme accent.
 *   **GNOME integration:** follows the system dark/light style.
 *   **MPRIS:** control from system media widgets and hardware media keys.
 
